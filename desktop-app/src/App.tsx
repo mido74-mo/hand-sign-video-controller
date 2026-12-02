@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import CameraTracker from './components/CameraTracker';
 import VideoPlayer, { type VideoPlayerMethods } from './components/VideoPlayer';
+import SignManager from './components/SignManager';
 import { createStateMachine, step, type ControlState } from './core/state-machine';
 import { matchVector } from './core/knn';
 import { SignSmoother } from './core/smoothing';
@@ -25,6 +26,7 @@ function App() {
   const [handsCount, setHandsCount] = useState(0);
   const [controlState, setControlState] = useState<ControlState>('OFF');
   const [continuousMode, setContinuousMode] = useState<ContinuousMode | null>(null);
+  const [view, setView] = useState<'control' | 'signs'>('control');
 
   const machineRef = useRef(createStateMachine());
   const smootherRef = useRef(new SignSmoother());
@@ -296,55 +298,94 @@ function App() {
         </div>
       </header>
 
-      <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex' }}>
-        <div style={{ flex: 0.6, borderRight: '1px solid #e2e8f0', overflow: 'hidden' }}>
-          <CameraTracker
-            config={{
-              modelPath: '/models/hand_landmarker.task',
-              wasmBasePath: '/models/',
-              numHands: 2,
-              minDetectionConfidence: 0.5,
-              minPresenceConfidence: 0.5,
-              minTrackingConfidence: 0.5,
-            }}
-            onResult={() => {}}
-            onCameraStatus={(active, error) => {
-              setCameraActive(active);
-              if (error) {
-                console.error('Camera error:', error);
-              }
-            }}
-          />
-        </div>
+      <nav style={{ padding: '8px 24px', borderBottom: '1px solid #e2e8f0', background: '#f8fafc', display: 'flex', gap: 16 }}>
+        <button
+          onClick={() => setView('control')}
+          style={{
+            padding: '6px 12px',
+            borderRadius: 4,
+            border: `1px solid ${view === 'control' ? '#2563eb' : '#cbd5e1'}`,
+            background: view === 'control' ? '#eff6ff' : 'transparent',
+            color: view === 'control' ? '#2563eb' : '#475569',
+            cursor: 'pointer',
+            fontSize: 13,
+          }}
+        >
+          Control
+        </button>
+        <button
+          onClick={() => setView('signs')}
+          style={{
+            padding: '6px 12px',
+            borderRadius: 4,
+            border: `1px solid ${view === 'signs' ? '#2563eb' : '#cbd5e1'}`,
+            background: view === 'signs' ? '#eff6ff' : 'transparent',
+            color: view === 'signs' ? '#2563eb' : '#475569',
+            cursor: 'pointer',
+            fontSize: 13,
+          }}
+        >
+          Sign manager
+        </button>
+      </nav>
 
-        <div style={{ flex: 0.4, overflow: 'hidden' }}>
-          <VideoPlayer ref={videoRef} />
+      {view === 'control' ? (
+        <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex' }}>
+          <div style={{ flex: 0.6, borderRight: '1px solid #e2e8f0', overflow: 'hidden' }}>
+            <CameraTracker
+              config={{
+                modelPath: '/models/hand_landmarker.task',
+                wasmBasePath: '/models/',
+                numHands: 2,
+                minDetectionConfidence: 0.5,
+                minPresenceConfidence: 0.5,
+                minTrackingConfidence: 0.5,
+              }}
+              onResult={() => {}}
+              onCameraStatus={(active, error) => {
+                setCameraActive(active);
+                if (error) {
+                  console.error('Camera error:', error);
+                }
+              }}
+            />
+          </div>
+
+          <div style={{ flex: 0.4, overflow: 'hidden' }}>
+            <VideoPlayer ref={videoRef} />
+          </div>
         </div>
-      </div>
+      ) : (
+        <SignManager />
+      )}
 
       <footer style={{ padding: '8px 24px', borderTop: '1px solid #e2e8f0', background: '#f8fafc', fontSize: 12, color: '#64748b', display: 'flex', justifyContent: 'space-between' }}>
+        {view === 'control' && (
+          <div>
+            {controlState === 'OFF' ? '⚪ Control off' : controlState === 'LOCKED' ? '🔒 Locked' : '✅ Active'}
+            &nbsp;•&nbsp;
+            {cameraActive ? '🟢 Camera' : '⚪ Camera off'}
+            &nbsp;•&nbsp;
+            Hands: {handsCount}
+            {continuousMode ? ` | Mode: ${continuousMode}` : ''}
+          </div>
+        )}
         <div>
-          {controlState === 'OFF' ? '⚪ Control off' : controlState === 'LOCKED' ? '🔒 Locked' : '✅ Active'}
-          &nbsp;•&nbsp;
-          {cameraActive ? '🟢 Camera' : '⚪ Camera off'}
-          &nbsp;•&nbsp;
-          Hands: {handsCount}
-          {continuousMode ? ` | Mode: ${continuousMode}` : ''}
-        </div>
-        <div>
-          <button
-            onClick={toggleControl}
-            style={{
-              padding: '6px 12px',
-              borderRadius: 4,
-              border: 'none',
-              background: controlState === 'OFF' ? '#2563eb' : '#ef4444',
-              color: '#fff',
-              cursor: 'pointer',
-            }}
-          >
-            {controlState === 'OFF' ? 'Enable control' : 'Disable control'}
-          </button>
+          {view === 'control' && (
+            <button
+              onClick={toggleControl}
+              style={{
+                padding: '6px 12px',
+                borderRadius: 4,
+                border: 'none',
+                background: controlState === 'OFF' ? '#2563eb' : '#ef4444',
+                color: '#fff',
+                cursor: 'pointer',
+              }}
+            >
+              {controlState === 'OFF' ? 'Enable control' : 'Disable control'}
+            </button>
+          )}
         </div>
       </footer>
     </div>
