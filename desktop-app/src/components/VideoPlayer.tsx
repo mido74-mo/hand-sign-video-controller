@@ -32,6 +32,11 @@ export interface VideoPlayerMethods {
   setVolume: (level: number) => void;
   setRate: (rate: number) => void;
   loadVideo: (path: string) => void;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  getVolume: () => number;
+  getPlaybackRate: () => number;
+  isPaused: () => boolean;
 }
 
 interface VideoPlayerProps {
@@ -264,6 +269,27 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
             video.load();
             video.play().catch(() => {});
           }
+        },
+        // --- Getters for continuous control engine ---
+        getCurrentTime: () => {
+          const video = videoRef.current;
+          return video ? video.currentTime : 0;
+        },
+        getDuration: () => {
+          const video = videoRef.current;
+          return video ? video.duration : 0;
+        },
+        getVolume: () => {
+          const video = videoRef.current;
+          return video ? video.volume : 0;
+        },
+        getPlaybackRate: () => {
+          const video = videoRef.current;
+          return video ? video.playbackRate : 1;
+        },
+        isPaused: () => {
+          const video = videoRef.current;
+          return video ? video.paused : true;
         },
       }),
       []

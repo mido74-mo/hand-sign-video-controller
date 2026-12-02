@@ -4,18 +4,32 @@ import VideoPlayer, { type VideoPlayerMethods } from './components/VideoPlayer';
 import { createStateMachine, step, type ControlState } from './core/state-machine';
 import { matchVector } from './core/knn';
 import { SignSmoother } from './core/smoothing';
+import { ContinuousEngine, type ContinuousCommand } from './core/continuous';
 import { loadSigns, loadMappings, loadSettings } from './storage/signs';
 import type { Sign, SignMapping, Settings, ActionType } from './types/sign';
+
+type ContinuousMode = 'scrub' | 'volume' | 'hold-speed';
+
+function continuousModeFor(action: ActionType): ContinuousMode | null {
+  switch (action) {
+    case 'scrub': return 'scrub';
+    case 'volume': return 'volume';
+    case 'hold-speed': return 'hold-speed';
+    default: return null;
+  }
+}
 
 function App() {
   const [version, setVersion] = useState<string>('');
   const [cameraActive, setCameraActive] = useState(false);
   const [handsCount, setHandsCount] = useState(0);
   const [controlState, setControlState] = useState<ControlState>('OFF');
-  const [lastSign, setLastSign] = useState<string>('');
+  const [continuousMode, setContinuousMode] = useState<ContinuousMode | null>(null);
 
   const machineRef = useRef(createStateMachine());
   const smootherRef = useRef(new SignSmoother());
+  const continuousEngineRef = useRef(new ContinuousEngine());
+  const currentContinuousSignIdRef = useRef<string | null>(null);
   const videoRef = useRef<VideoPlayerMethods>(null);
 
   // Load persistent data
@@ -56,7 +70,7 @@ function App() {
       'hand-landmarks',
       (...args: unknown[]) => {
         const payload = args[1] as {
-          hands: Array<{ handedness: string; landmarks: number[]; confidence: number }>;
+          hands: Array<{ handedness: string; landmarks: number[]; confidence: number; wrist: { x: number; y: number } }>;
           timestamp: number;
         };
         const { hands } = payload;
@@ -67,12 +81,25 @@ function App() {
         const settings = (window as any).__handSignSettings as Settings;
         const machine = machineRef.current;
         const smoother = smootherRef.current;
+        const engine = continuousEngineRef.current;
 
-        const dominant = hands.find((h) => h.handedness === 'Right');
+        const dominantHandPref = settings.dominantHand;
+        const dominant = hands.find((h) =>
+          dominantHandPref === 'right' ? h.handedness === 'Right' : h.handedness === 'Left'
+        );
+        const nonDominant = hands.find((h) =>
+          dominantHandPref === 'right' ? h.handedness === 'Left' : h.handedness === 'Right'
+        );
         const now = payload.timestamp;
 
         if (!dominant) {
           smoother.reset();
+          if (currentContinuousSignIdRef.current !== null) {
+            const cmds = engine.stop();
+            executeContinuousCommands(cmds, videoRef.current);
+            currentContinuousSignIdRef.current = null;
+            setContinuousMode(null);
+          }
           return;
         }
 
@@ -85,9 +112,64 @@ function App() {
         const confirmedSignId = result.matched && result.sign ? result.sign.id : null;
         const emittedSignId = smoother.observe(confirmedSignId, now);
 
+        // --- Continuous control handling ---
         if (emittedSignId) {
-          setLastSign(emittedSignId);
-          handleSignDetected(emittedSignId, machine, smoother, settings, mappings);
+          const mapping = mappings.find((m) => m.signId === emittedSignId);
+          const action = mapping?.action;
+          const mode = action ? continuousModeFor(action) : null;
+
+          if (mode) {
+            // Continuous mode engaged
+            if (currentContinuousSignIdRef.current !== emittedSignId) {
+              // Switching to a new continuous sign
+              continuousEngineRef.current.stop();
+              currentContinuousSignIdRef.current = emittedSignId;
+              setContinuousMode(mode);
+
+              const anchor = nonDominant ? { x: nonDominant.wrist.x, y: nonDominant.wrist.y } : { x: 0.5, y: 0.5 };
+              const startCmds = engine.start(mode, anchor.x, anchor.y, now);
+              executeContinuousCommands(startCmds, videoRef.current);
+
+              // Emit CONTINUOUS_START to state machine (suspends idle timer)
+              const { context } = step(machine, { type: 'CONTINUOUS_START' }, now);
+              machineRef.current = context;
+              setControlState(context.state);
+            } else {
+              // Same continuous sign - update engine with new position
+              const anchor = nonDominant ? { x: nonDominant.wrist.x, y: nonDominant.wrist.y } : { x: 0.5, y: 0.5 };
+              const videoState = {
+                currentTime: videoRef.current?.getCurrentTime() ?? 0,
+                duration: videoRef.current?.getDuration() ?? 0,
+                volume: videoRef.current?.getVolume() ?? 0,
+                playbackRate: videoRef.current?.getPlaybackRate() ?? 1,
+                paused: videoRef.current?.isPaused() ?? true,
+              };
+              const cmds = engine.update(anchor, videoState, now);
+              executeContinuousCommands(cmds, videoRef.current);
+            }
+          } else {
+            // Discrete or reserved sign - stop any continuous mode first
+            if (currentContinuousSignIdRef.current !== null) {
+              continuousEngineRef.current.stop();
+              currentContinuousSignIdRef.current = null;
+              setContinuousMode(null);
+              const { context } = step(machine, { type: 'CONTINUOUS_END' }, now);
+              machineRef.current = context;
+              setControlState(context.state);
+            }
+            handleSignDetected(emittedSignId, machine, smoother, settings, mappings);
+          }
+        } else {
+          // No sign emitted - stop continuous mode if running
+          if (currentContinuousSignIdRef.current !== null) {
+            continuousEngineRef.current.stop();
+            currentContinuousSignIdRef.current = null;
+            setContinuousMode(null);
+            const { context } = step(machine, { type: 'CONTINUOUS_END' }, now);
+            machineRef.current = context;
+            setControlState(context.state);
+          }
+          smoother.reset();
         }
       }
     );
@@ -173,6 +255,23 @@ function App() {
     }
   };
 
+  const executeContinuousCommands = (cmds: ContinuousCommand[], video: VideoPlayerMethods | null) => {
+    if (!video) return;
+    for (const cmd of cmds) {
+      switch (cmd.action) {
+        case 'seek-to':
+          video.seekTo(cmd.value);
+          break;
+        case 'volume-set':
+          video.setVolume(cmd.value);
+          break;
+        case 'rate-set':
+          video.setRate(cmd.value);
+          break;
+      }
+    }
+  };
+
   const toggleControl = () => {
     const machine = machineRef.current;
     if (machine.state === 'OFF') {
@@ -230,7 +329,7 @@ function App() {
           {cameraActive ? '🟢 Camera' : '⚪ Camera off'}
           &nbsp;•&nbsp;
           Hands: {handsCount}
-          {lastSign ? ` | Last sign: ${lastSign}` : ''}
+          {continuousMode ? ` | Mode: ${continuousMode}` : ''}
         </div>
         <div>
           <button
