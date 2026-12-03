@@ -13,6 +13,43 @@
     "preview": "vite preview",
     "package": "electron-builder"
   },
+  "build": {
+    "appId": "com.hand-sign-video.controller",
+    "productName": "Hand Sign Video Controller",
+    "directories": {
+      "app": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "public/**/*",
+      "electron/main.js",
+      "electron/preload.js"
+    ],
+    "extraResources": [
+      {
+        "from": "public/models",
+        "to": "models",
+        "filter": ["**/*"]
+      }
+    ],
+    "win": {
+      "target": "nsis"
+    },
+    "linux": {
+      "target": ["appimage", "deb"],
+      "category": "Video",
+      "mimeTypes": [
+        "video/mp4",
+        "video/webm",
+        "video/ogg",
+        "video/x-matroska",
+        "video/avi",
+        "video/flv",
+        "video/x-ms-wmv"
+      ]
+    }
+  },
   "dependencies": {
     "@mediapipe/tasks-vision": "^1.2.3",
     "react": "^18.3.1",

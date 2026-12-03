@@ -2,11 +2,14 @@ import { useState, useEffect, useRef } from 'react';
 import CameraTracker from './components/CameraTracker';
 import VideoPlayer, { type VideoPlayerMethods } from './components/VideoPlayer';
 import SignManager from './components/SignManager';
+import Wizard from './components/Wizard';
+import AccuracyTest from './components/AccuracyTest';
+import { RecordSign } from './components/RecordSign';
 import { createStateMachine, step, type ControlState } from './core/state-machine';
 import { matchVector } from './core/knn';
 import { SignSmoother } from './core/smoothing';
 import { ContinuousEngine, type ContinuousCommand } from './core/continuous';
-import { loadSigns, loadMappings, loadSettings } from './storage/signs';
+import { loadSigns, loadMappings, loadSettings, getSetupComplete } from './storage/signs';
 import type { Sign, SignMapping, Settings, ActionType } from './types/sign';
 
 type ContinuousMode = 'scrub' | 'volume' | 'hold-speed';
@@ -26,7 +29,7 @@ function App() {
   const [handsCount, setHandsCount] = useState(0);
   const [controlState, setControlState] = useState<ControlState>('OFF');
   const [continuousMode, setContinuousMode] = useState<ContinuousMode | null>(null);
-  const [view, setView] = useState<'control' | 'signs'>('control');
+  const [view, setView] = useState<'control' | 'signs' | 'wizard' | 'accuracy' | 'record' | 'accuracy-test'>('control');
 
   const machineRef = useRef(createStateMachine());
   const smootherRef = useRef(new SignSmoother());
@@ -34,7 +37,6 @@ function App() {
   const currentContinuousSignIdRef = useRef<string | null>(null);
   const videoRef = useRef<VideoPlayerMethods>(null);
 
-  // Load persistent data
   useEffect(() => {
     const settings = loadSettings();
     const signs = loadSigns();
@@ -48,9 +50,12 @@ function App() {
     (window as any).__handSignSigns = signs;
     (window as any).__handSignMappings = mappings;
     (window as any).__handSignSettings = settings;
+
+    if (!getSetupComplete()) {
+      setView('wizard');
+    }
   }, []);
 
-  // Fetch app version via IPC
   useEffect(() => {
     (async () => {
       if (window.electronAPI) {
@@ -64,7 +69,6 @@ function App() {
     })();
   }, []);
 
-  // Handle hand landmarks from camera tracker
   useEffect(() => {
     if (!window.electronAPI) return;
 
@@ -114,16 +118,13 @@ function App() {
         const confirmedSignId = result.matched && result.sign ? result.sign.id : null;
         const emittedSignId = smoother.observe(confirmedSignId, now);
 
-        // --- Continuous control handling ---
         if (emittedSignId) {
           const mapping = mappings.find((m) => m.signId === emittedSignId);
           const action = mapping?.action;
           const mode = action ? continuousModeFor(action) : null;
 
           if (mode) {
-            // Continuous mode engaged
             if (currentContinuousSignIdRef.current !== emittedSignId) {
-              // Switching to a new continuous sign
               continuousEngineRef.current.stop();
               currentContinuousSignIdRef.current = emittedSignId;
               setContinuousMode(mode);
@@ -132,12 +133,10 @@ function App() {
               const startCmds = engine.start(mode, anchor.x, anchor.y, now);
               executeContinuousCommands(startCmds, videoRef.current);
 
-              // Emit CONTINUOUS_START to state machine (suspends idle timer)
               const { context } = step(machine, { type: 'CONTINUOUS_START' }, now);
               machineRef.current = context;
               setControlState(context.state);
             } else {
-              // Same continuous sign - update engine with new position
               const anchor = nonDominant ? { x: nonDominant.wrist.x, y: nonDominant.wrist.y } : { x: 0.5, y: 0.5 };
               const videoState = {
                 currentTime: videoRef.current?.getCurrentTime() ?? 0,
@@ -150,7 +149,6 @@ function App() {
               executeContinuousCommands(cmds, videoRef.current);
             }
           } else {
-            // Discrete or reserved sign - stop any continuous mode first
             if (currentContinuousSignIdRef.current !== null) {
               continuousEngineRef.current.stop();
               currentContinuousSignIdRef.current = null;
@@ -162,7 +160,6 @@ function App() {
             handleSignDetected(emittedSignId, machine, smoother, settings, mappings);
           }
         } else {
-          // No sign emitted - stop continuous mode if running
           if (currentContinuousSignIdRef.current !== null) {
             continuousEngineRef.current.stop();
             currentContinuousSignIdRef.current = null;
@@ -287,6 +284,9 @@ function App() {
     }
   };
 
+  const isControlView = view === 'control';
+  const isSignsView = view === 'signs';
+
   return (
     <div style={{ padding: 0, fontFamily: 'system-ui, sans-serif', height: '100vh', display: 'flex', flexDirection: 'column' }}>
       <header style={{ padding: '12px 24px', borderBottom: '1px solid #e2e8f0', background: '#ffffff', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -298,69 +298,99 @@ function App() {
         </div>
       </header>
 
-      <nav style={{ padding: '8px 24px', borderBottom: '1px solid #e2e8f0', background: '#f8fafc', display: 'flex', gap: 16 }}>
-        <button
-          onClick={() => setView('control')}
-          style={{
-            padding: '6px 12px',
-            borderRadius: 4,
-            border: `1px solid ${view === 'control' ? '#2563eb' : '#cbd5e1'}`,
-            background: view === 'control' ? '#eff6ff' : 'transparent',
-            color: view === 'control' ? '#2563eb' : '#475569',
-            cursor: 'pointer',
-            fontSize: 13,
-          }}
-        >
-          Control
-        </button>
-        <button
-          onClick={() => setView('signs')}
-          style={{
-            padding: '6px 12px',
-            borderRadius: 4,
-            border: `1px solid ${view === 'signs' ? '#2563eb' : '#cbd5e1'}`,
-            background: view === 'signs' ? '#eff6ff' : 'transparent',
-            color: view === 'signs' ? '#2563eb' : '#475569',
-            cursor: 'pointer',
-            fontSize: 13,
-          }}
-        >
-          Sign manager
-        </button>
-      </nav>
-
-      {view === 'control' ? (
-        <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex' }}>
-          <div style={{ flex: 0.6, borderRight: '1px solid #e2e8f0', overflow: 'hidden' }}>
-            <CameraTracker
-              config={{
-                modelPath: '/models/hand_landmarker.task',
-                wasmBasePath: '/models/',
-                numHands: 2,
-                minDetectionConfidence: 0.5,
-                minPresenceConfidence: 0.5,
-                minTrackingConfidence: 0.5,
-              }}
-              onResult={() => {}}
-              onCameraStatus={(active, error) => {
-                setCameraActive(active);
-                if (error) {
-                  console.error('Camera error:', error);
-                }
-              }}
-            />
-          </div>
-
-          <div style={{ flex: 0.4, overflow: 'hidden' }}>
-            <VideoPlayer ref={videoRef} />
-          </div>
+      {view === 'wizard' && (
+        <div style={{ flex: 1, overflow: 'hidden' }}>
+          <Wizard />
         </div>
-      ) : (
-        <SignManager />
       )}
+      {view === 'accuracy-test' && (
+        <div style={{ flex: 1, overflow: 'hidden' }}>
+          <AccuracyTest />
+        </div>
+      )}
+      {view === 'record' && (
+        <div style={{ flex: 1, overflow: 'hidden' }}>
+          <RecordSign
+            onSignRecorded={(sign) => {
+              const signsList = loadSigns();
+              signsList.push(sign);
+              localStorage.setItem('hand-sign-signs', JSON.stringify(signsList));
+              setView('control');
+            }}
+          />
+        </div>
+      )}
+      {isControlView || isSignsView ? (
+        <>
+          <nav style={{ padding: '8px 24px', borderBottom: '1px solid #e2e8f0', background: '#f8fafc', display: 'flex', gap: 16 }}>
+            <button
+              onClick={() => setView('control')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: 4,
+                border: `1px solid ${isControlView ? '#2563eb' : '#cbd5e1'}`,
+                background: isControlView ? '#eff6ff' : 'transparent',
+                color: isControlView ? '#2563eb' : '#475569',
+                cursor: 'pointer',
+                fontSize: 13,
+              }}
+            >
+              Control
+            </button>
+            <button
+              onClick={() => setView('signs')}
+              style={{
+                padding: '6px 12px',
+                borderRadius: 4,
+                border: `1px solid ${isSignsView ? '#2563eb' : '#cbd5e1'}`,
+                background: isSignsView ? '#eff6ff' : 'transparent',
+                color: isSignsView ? '#2563eb' : '#475569',
+                cursor: 'pointer',
+                fontSize: 13,
+              }}
+            >
+              Sign manager
+            </button>
+          </nav>
 
-      <footer style={{ padding: '8px 24px', borderTop: '1px solid #e2e8f0', background: '#f8fafc', fontSize: 12, color: '#64748b', display: 'flex', justifyContent: 'space-between' }}>
-        {view === 'control' && (
+          {isControlView ? (
+            <div style={{ flex: 1, overflow: 'hidden', position: 'relative', display: 'flex' }}>
+              <div style={{ flex: 0.6, borderRight: '1px solid #e2e8f0', overflow: 'hidden' }}>
+                <CameraTracker
+                  config={{
+                    modelPath: '/models/hand_landmarker.task',
+                    wasmBasePath: '/models/',
+                    numHands: 2,
+                    minDetectionConfidence: 0.5,
+                    minPresenceConfidence: 0.5,
+                    minTrackingConfidence: 0.5,
+                  }}
+                  onResult={() => {}}
+                  onCameraStatus={(active, error) => {
+                    setCameraActive(active);
+                    if (error) {
+                      console.error('Camera error:', error);
+                    }
+                  }}
+                />
+              </div>
+
+              <div style={{ flex: 0.4, overflow: 'hidden' }}>
+                <VideoPlayer ref={videoRef} />
+              </div>
+            </div>
+          ) : (
+            <SignManager />
+          )}
+        </>
+      ) : null}
+      {view !== 'control' && view !== 'signs' && view !== 'wizard' && view !== 'accuracy-test' && view !== 'record' && (
+        <div style={{ flex: 1, overflow: 'hidden' }}>
+          <SignManager />
+        </div>
+      )}
+      {view === 'control' && (
+        <footer style={{ padding: '8px 24px', borderTop: '1px solid #e2e8f0', background: '#f8fafc', fontSize: 12, color: '#64748b', display: 'flex', justifyContent: 'space-between' }}>
           <div>
             {controlState === 'OFF' ? '⚪ Control off' : controlState === 'LOCKED' ? '🔒 Locked' : '✅ Active'}
             &nbsp;•&nbsp;
@@ -369,9 +399,7 @@ function App() {
             Hands: {handsCount}
             {continuousMode ? ` | Mode: ${continuousMode}` : ''}
           </div>
-        )}
-        <div>
-          {view === 'control' && (
+          <div>
             <button
               onClick={toggleControl}
               style={{
@@ -385,9 +413,9 @@ function App() {
             >
               {controlState === 'OFF' ? 'Enable control' : 'Disable control'}
             </button>
-          )}
-        </div>
-      </footer>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

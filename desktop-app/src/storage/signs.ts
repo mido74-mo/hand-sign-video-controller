@@ -11,6 +11,7 @@ import { DEFAULT_SETTINGS } from '../types/sign';
 const SIGNS_KEY = 'hand-sign-signs';
 const SETTINGS_KEY = 'hand-sign-settings';
 const MAPPINGS_KEY = 'hand-sign-mappings';
+const SETUP_COMPLETE_KEY = 'hand-sign-setup-complete';
 
 const SCHEMA_VERSION = 1;
 
@@ -126,4 +127,19 @@ export function clearAllData(): void {
   localStorage.setItem(SIGNS_KEY, JSON.stringify([]));
   localStorage.setItem(SETTINGS_KEY, JSON.stringify({ ...DEFAULT_SETTINGS }));
   localStorage.setItem(MAPPINGS_KEY, JSON.stringify([]));
+  localStorage.setItem(SETUP_COMPLETE_KEY, 'false');
+}
+
+/** Get whether setup has been completed. */
+export function getSetupComplete(): boolean {
+  try {
+    return localStorage.getItem(SETUP_COMPLETE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** Set whether setup has been completed. */
+export function setSetupComplete(done: boolean): void {
+  localStorage.setItem(SETUP_COMPLETE_KEY, String(!!done));
 }

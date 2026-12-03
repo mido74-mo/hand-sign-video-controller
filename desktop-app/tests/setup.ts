@@ -12,6 +12,31 @@ Object.defineProperty(window, 'electronAPI', {
   writable: true,
 });
 
+// Mock chrome.runtime for tests
+Object.defineProperty(window, 'chrome', {
+  value: {
+    runtime: {
+      onInstalled: { addListener: vi.fn() },
+      getManifest: vi.fn(() => ({ version: '1.0.0' })),
+      id: 'test-extension-id',
+      offscreen: {
+        createDocument: vi.fn(),
+        closeDocument: vi.fn(),
+        hasDocument: vi.fn(() => Promise.resolve(false)),
+      },
+      action: {
+        setIcon: vi.fn(),
+        setBadgeText: vi.fn(),
+        setBadgeBackgroundColor: vi.fn(),
+      },
+      scripting: {
+        executeScript: vi.fn(),
+      },
+    },
+  },
+  writable: true,
+});
+
 // Mock localStorage
 const localStorageMock = (() => {
   let store: Record<string, string> = {};
