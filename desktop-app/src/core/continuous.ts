@@ -27,6 +27,14 @@ export interface ContinuousCommand {
   finalize?: boolean; // true when this is the final command of a continuous gesture
 }
 
+export interface ContinuousVideoState {
+  currentTime: number;
+  duration: number;
+  volume: number;
+  playbackRate: number;
+  paused: boolean;
+}
+
 export interface ContinuousEngineConfig {
   scrubSensitivity: number;
   volumeSensitivity: number;
@@ -44,6 +52,9 @@ export const DEFAULT_CONTINUOUS_CONFIG: ContinuousEngineConfig = {
   seekThrottleMs: 200,
 };
 
+const SEEK_EPSILON_SECONDS = 0.01;
+const VOLUME_EPSILON = 0.001;
+
 /**
  * Engine state. One continuous mode can be active at a time.
  */
@@ -54,6 +65,15 @@ export class ContinuousEngine {
   private anchorY: number | null = null; // volume anchor (y position when mode started)
   private lastSeekTime = 0;
 
+  // Video state captured at gesture start. Targets are always computed
+  // relative to this anchor so repeated updates do not accumulate (runaway).
+  private startTime = 0;
+  private startVolume = 0;
+  private duration = 0;
+  private lastSeekTarget: number | null = null;
+  private lastVolumeTarget: number | null = null;
+  private lastPosition: { x: number; y: number } | null = null;
+
   // Hold-speed state.
   private previousRate = 1;
 
@@ -62,26 +82,62 @@ export class ContinuousEngine {
   }
 
   /**
-   * Begin a continuous mode. Captures the non-dominant hand's start anchor.
-   * Returns any immediate command (e.g. rate-set for hold-speed).
+   * Begin a continuous mode. Captures the non-dominant hand's start anchor and
+   * the video's starting state. Returns any commands to execute immediately,
+   * including final commands from a previous mode when switching directly.
    */
   start(
     mode: ContinuousMode,
     anchorX: number,
     anchorY: number,
-    now: number = Date.now()
+    now: number = Date.now(),
+    videoState?: Partial<ContinuousVideoState> | null
   ): ContinuousCommand[] {
-    this.stopInternal(false);
+    const wasHoldSpeed = this.mode === 'hold-speed';
+    const carriedPreviousRate = this.previousRate;
+
+    // Switching modes must still finalize the previous mode (restore rate,
+    // final scrub position).
+    const commands = this.stopInternal(true);
+
     this.mode = mode;
     this.anchorX = anchorX;
     this.anchorY = anchorY;
+    this.startTime = videoState?.currentTime ?? 0;
+    this.startVolume = videoState?.volume ?? 0;
+    this.duration = videoState?.duration ?? 0;
     this.lastSeekTime = now;
+    this.lastSeekTarget = null;
+    this.lastVolumeTarget = this.startVolume;
+    this.lastPosition = null;
 
-    const commands: ContinuousCommand[] = [];
     if (mode === 'hold-speed') {
+      this.previousRate = wasHoldSpeed
+        ? carriedPreviousRate
+        : (videoState?.playbackRate ?? 1);
       commands.push({ action: 'rate-set', value: this.config.holdSpeedRate });
+    } else {
+      this.previousRate = 1;
     }
+
     return commands;
+  }
+
+  private scrubTarget(x: number, duration: number): number {
+    const anchor = this.anchorX ?? x;
+    const dx = x - anchor;
+    const raw =
+      this.startTime +
+      dx * this.config.scrubSensitivity * this.config.seekStepSeconds;
+    return Math.max(0, Math.min(raw, duration));
+  }
+
+  private volumeTarget(y: number): number {
+    const anchor = this.anchorY ?? y;
+    const dy = y - anchor;
+    // Screen Y increases downward; moving hand UP (dy < 0) raises volume.
+    const raw = this.startVolume - dy * this.config.volumeSensitivity;
+    return Math.max(0, Math.min(raw, 1));
   }
 
   /**
@@ -90,41 +146,42 @@ export class ContinuousEngine {
    */
   update(
     position: { x: number; y: number },
-    video: {
-      currentTime: number;
-      duration: number;
-      volume: number;
-      playbackRate: number;
-      paused: boolean;
-    },
+    video: ContinuousVideoState,
     now: number = Date.now()
   ): ContinuousCommand[] {
     if (!this.mode || this.anchorX === null || this.anchorY === null) return [];
 
-    const dx = position.x - this.anchorX;
-    const dy = position.y - this.anchorY;
+    this.lastPosition = position;
+    if (video.duration > 0) {
+      this.duration = video.duration;
+    }
+
     const commands: ContinuousCommand[] = [];
 
     switch (this.mode) {
       case 'scrub': {
-        // Horizontal motion drives the seek. Throttle seeks.
-        if (Math.abs(dx) > 0 && now - this.lastSeekTime >= (this.config.seekThrottleMs ?? 200)) {
-          const targetTime = Math.max(0, Math.min(video.currentTime + dx * this.config.scrubSensitivity, video.duration ?? 0));
+        if (video.duration <= 0) break;
+        const targetTime = this.scrubTarget(position.x, video.duration);
+        const changed =
+          this.lastSeekTarget === null ||
+          Math.abs(targetTime - this.lastSeekTarget) >= SEEK_EPSILON_SECONDS;
+        const throttleMs = this.config.seekThrottleMs ?? 200;
+        if (changed && now - this.lastSeekTime >= throttleMs) {
           commands.push({ action: 'seek-to', value: targetTime });
+          this.lastSeekTarget = targetTime;
           this.lastSeekTime = now;
         }
         break;
       }
 
       case 'volume': {
-        // Vertical motion drives volume. Up = increase, down = decrease.
-        if (Math.abs(dy) > 0) {
-          // Screen Y increases downward; moving hand UP (dy < 0) raises volume.
-          const volumeDelta = -dy * this.config.volumeSensitivity * 0.05;
-          const targetVolume = Math.max(0, Math.min(video.volume + volumeDelta, 1));
-          if (targetVolume !== video.volume) {
-            commands.push({ action: 'volume-set', value: targetVolume });
-          }
+        const targetVolume = this.volumeTarget(position.y);
+        const changed =
+          this.lastVolumeTarget === null ||
+          Math.abs(targetVolume - this.lastVolumeTarget) >= VOLUME_EPSILON;
+        if (changed) {
+          commands.push({ action: 'volume-set', value: targetVolume });
+          this.lastVolumeTarget = targetVolume;
         }
         break;
       }
@@ -140,24 +197,59 @@ export class ContinuousEngine {
 
   /**
    * End the continuous mode (hand released or tracking lost). Returns final
-   * commands (e.g. restore previous rate for hold-speed).
+   * commands (restore previous rate for hold-speed, finalized scrub seek).
    */
   stop(): ContinuousCommand[] {
     return this.stopInternal(true);
   }
 
-  private stopInternal(_finalize: boolean): ContinuousCommand[] {
+  private stopInternal(finalize: boolean): ContinuousCommand[] {
     const commands: ContinuousCommand[] = [];
 
+    if (
+      this.mode === 'scrub' &&
+      finalize &&
+      this.lastPosition !== null &&
+      this.duration > 0
+    ) {
+      const target = this.scrubTarget(this.lastPosition.x, this.duration);
+      if (
+        this.lastSeekTarget === null ||
+        Math.abs(target - this.lastSeekTarget) >= SEEK_EPSILON_SECONDS
+      ) {
+        commands.push({ action: 'seek-to', value: target, finalize: true });
+      }
+    }
+
+    if (this.mode === 'volume' && finalize && this.lastPosition !== null) {
+      const target = this.volumeTarget(this.lastPosition.y);
+      if (
+        this.lastVolumeTarget === null ||
+        Math.abs(target - this.lastVolumeTarget) >= VOLUME_EPSILON
+      ) {
+        commands.push({ action: 'volume-set', value: target, finalize: true });
+      }
+    }
+
     if (this.mode === 'hold-speed') {
-      commands.push({ action: 'rate-set', value: this.previousRate });
-      this.previousRate = 1;
+      commands.push({
+        action: 'rate-set',
+        value: this.previousRate,
+        finalize: true,
+      });
     }
 
     this.mode = null;
     this.anchorX = null;
     this.anchorY = null;
+    this.startTime = 0;
+    this.startVolume = 0;
+    this.duration = 0;
     this.lastSeekTime = 0;
+    this.lastSeekTarget = null;
+    this.lastVolumeTarget = null;
+    this.lastPosition = null;
+    this.previousRate = 1;
 
     return commands;
   }

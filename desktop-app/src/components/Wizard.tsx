@@ -6,12 +6,31 @@
  * Sets setupComplete when done.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { loadSigns } from '../storage/signs';
 import { getSetupComplete, setSetupComplete } from '../storage/signs';
-import type { Sign } from '../types/sign';
+import type { ActionType, Sign } from '../types/sign';
 
-type Step =
+const ACTION_LABELS: Record<ActionType, string> = {
+  'play-pause': 'Play / pause',
+  'mute-unmute': 'Mute / unmute',
+  fullscreen: 'Fullscreen',
+  next: 'Next',
+  previous: 'Previous',
+  'seek-forward': 'Seek forward',
+  'seek-backward': 'Seek backward',
+  'speed-up': 'Speed up',
+  'speed-down': 'Speed down',
+  'volume-up': 'Volume up',
+  'volume-down': 'Volume down',
+  'hold-speed': 'Hold for speed',
+  scrub: 'Scrub',
+  volume: 'Volume',
+};
+
+const ACTION_TYPES = Object.keys(ACTION_LABELS) as ActionType[];
+
+export type Step =
   | 'welcome'
   | 'permission'
   | 'record-wake'
@@ -40,14 +59,35 @@ const STEP_TITLES: Record<Step, string> = {
   finish: 'You’re all set',
 };
 
-function Wizard() {
-  const [step, setStep] = useState<Step>('welcome');
+export interface WizardProps {
+  /** Open the recorder for a sign (id, display name, optional wake/lock). */
+  onRecordSign?: (id: string, name: string, reserved?: 'wake' | 'lock') => void;
+  /** Open the accuracy test preselected to a sign. */
+  onOpenAccuracy?: (signId: string) => void;
+  /** Setup finished — navigate back to the control view. */
+  onSetupComplete?: () => void;
+  /** Step to start on (restored by the parent after visiting other views). */
+  initialStep?: Step;
+  /** Notified whenever the step changes so the parent can restore it. */
+  onStepChange?: (step: Step) => void;
+}
+
+function Wizard({ onRecordSign, onOpenAccuracy, onSetupComplete, initialStep, onStepChange }: WizardProps) {
+  const [step, setStepInternal] = useState<Step>(initialStep ?? 'welcome');
   const [setupDone, setSetupDone] = useState<boolean | null>(null);
+
+  const setStep = useCallback(
+    (nextStep: Step) => {
+      setStepInternal(nextStep);
+      onStepChange?.(nextStep);
+    },
+    [onStepChange]
+  );
 
   useEffect(() => {
     const done = getSetupComplete();
     setSetupDone(done);
-    if (done) setStep('finish');
+    if (done) setStepInternal('finish');
   }, []);
 
   const next = () => {
@@ -56,19 +96,15 @@ function Wizard() {
   };
 
   const startRecording = (id: string, name: string, reserved?: 'wake' | 'lock') => {
-    // Navigate to record-sign page
-    window.location.hash = `#record/${id}/${encodeURIComponent(name)}/${reserved ?? ''}`;
+    onRecordSign?.(id, name, reserved);
   };
 
   const completeSetup = async () => {
     await setSetupComplete(true);
     setSetupDone(true);
     setStep('finish');
+    onSetupComplete?.();
   };
-
-  if (setupDone) {
-    setStep('finish');
-  }
 
   return (
     <div style={{ padding: 24, fontFamily: 'system-ui, sans-serif', maxWidth: 700 }}>
@@ -170,13 +206,13 @@ function Wizard() {
             Record one sign per action you want to control.
           </p>
           <div style={{ display: 'grid', gap: 8, marginBottom: 12 }}>
-            {['play-pause', 'mute-unmute', 'fullscreen', 'next', 'previous'].map((action) => (
+            {ACTION_TYPES.map((action) => (
               <button
                 key={action}
-                onClick={() => startRecording(action, action)}
+                onClick={() => startRecording(action, ACTION_LABELS[action])}
                 style={{ padding: '8px 12px', fontSize: 13, textAlign: 'left', cursor: 'pointer', border: '1px solid #cbd5e1', background: '#fff', borderRadius: 6 }}
               >
-                Record “{action}” sign
+                Record “{ACTION_LABELS[action]}” sign
               </button>
             ))}
           </div>
@@ -187,7 +223,7 @@ function Wizard() {
       )}
 
       {step === 'accuracy' && (
-        <AccuracyStep onFinish={next} />
+        <AccuracyStep onFinish={next} onOpenAccuracyTest={onOpenAccuracy} />
       )}
 
       {step === 'finish' && (
@@ -209,7 +245,13 @@ function Wizard() {
   );
 }
 
-function AccuracyStep({ onFinish }: { onFinish: () => void }) {
+function AccuracyStep({
+  onFinish,
+  onOpenAccuracyTest,
+}: {
+  onFinish: () => void;
+  onOpenAccuracyTest?: (signId: string) => void;
+}) {
   const [signs, setSigns] = useState<Sign[]>([]);
 
   useEffect(() => {
@@ -218,7 +260,7 @@ function AccuracyStep({ onFinish }: { onFinish: () => void }) {
   }, []);
 
   const openAccuracyTest = (signId: string) => {
-    window.location.hash = `#accuracy/${signId}`;
+    onOpenAccuracyTest?.(signId);
   };
 
   return (

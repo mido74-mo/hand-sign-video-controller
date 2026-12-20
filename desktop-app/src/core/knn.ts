@@ -13,7 +13,7 @@ import type { Sign } from '../types/sign';
 import { vectorDistance } from '../core/normalize';
 
 export interface MatchResult {
-  /** Matched sign, or null when no sign is confidently matched. */
+  /** Best-matching sign, or null when no candidate samples exist. */
   sign: Sign | null;
   /** Mean distance to the k nearest neighbors (lower = better). */
   distance: number;
@@ -26,7 +26,7 @@ export interface MatchResult {
 export interface KnnOptions {
   /** Number of neighbors to consider (default 5). */
   k?: number;
-  /** Distance threshold above which no match is returned (default 0.15). */
+  /** Distance threshold above which no match is returned (default 0.18, RMS units). */
   threshold?: number;
   /** Minimum sample confidence to consider during matching (default 0.5). */
   minSampleConfidence?: number;
@@ -34,7 +34,7 @@ export interface KnnOptions {
 
 export const DEFAULT_KNN_OPTIONS: Required<KnnOptions> = {
   k: 5,
-  threshold: 0.15,
+  threshold: 0.18,
   minSampleConfidence: 0.5,
 };
 
@@ -111,7 +111,8 @@ export function matchVector(vector: number[], signs: Sign[], options: KnnOptions
 
   const sign = signs.find((s) => s.id === bestSignId) ?? null;
   return {
-    sign: matched ? sign : null,
+    // Always surface the best candidate; callers gate on `matched`.
+    sign,
     distance: bestMean,
     confidence,
     matched,

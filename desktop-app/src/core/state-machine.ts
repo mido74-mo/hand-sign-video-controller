@@ -175,10 +175,16 @@ export function step(
           break;
         case 'CONTINUOUS_START':
           next = startContinuous(next);
+          // Engaging a continuous gesture counts as a valid sign occurrence so
+          // the idle timer cannot fire immediately if the gesture engaged late.
+          next.lastSignTimestamp = now;
           actions.push('CONTINUOUS_ENGAGED');
           break;
         case 'CONTINUOUS_END':
           next = endContinuous(next);
+          // Restart the idle countdown from release so ending a long gesture
+          // does not immediately time out to LOCKED.
+          next.lastSignTimestamp = now;
           actions.push('CONTINUOUS_DISENGAGED');
           break;
         case 'MANUAL_ON':

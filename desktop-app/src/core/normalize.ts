@@ -134,11 +134,14 @@ export function normalizeLandmarks(
 }
 
 /**
- * Distance between two normalized vectors (Euclidean). Lower = more similar.
- * Returns Number.POSITIVE_INFINITY if lengths differ.
+ * Distance between two normalized vectors: root-mean-square (per-coordinate)
+ * Euclidean distance, i.e. Euclidean / sqrt(n). RMS keeps thresholds
+ * meaningful independent of vector length: same-pose recordings typically
+ * measure 0.04–0.15, different poses 0.3+. Returns
+ * Number.POSITIVE_INFINITY if lengths differ (or are zero).
  */
 export function vectorDistance(a: number[], b: number[]): number {
-  if (a.length !== b.length) {
+  if (a.length !== b.length || a.length === 0) {
     return Number.POSITIVE_INFINITY;
   }
   let sum = 0;
@@ -146,5 +149,5 @@ export function vectorDistance(a: number[], b: number[]): number {
     const d = a[i] - b[i];
     sum += d * d;
   }
-  return Math.sqrt(sum);
+  return Math.sqrt(sum / a.length);
 }

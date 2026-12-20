@@ -5,19 +5,26 @@
  *  1. Countdown (3 seconds) to get ready
  *  2. Capture ~40 frames while holding the sign steadily
  *  3. Discard low-confidence frames
- *  4. Show progress and save the sign
+ *   4. Show progress and save the sign
  *
- * Works with the camera tracker: listens for HAND_LANDMARKS events and
- * captures frames during the recording window.
+ * Owns its own CameraTracker and captures frames through its onResult
+ * callback while recording.
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import type { Sign, HandRole } from '../types/sign';
+import CameraTracker, { type TrackerResult } from './CameraTracker';
+import type { Sign, HandRole, ActionType } from '../types/sign';
 
 export interface RecordSignProps {
   onSignRecorded: (sign: Sign) => void;
   onCancel?: () => void;
   initialHandRole?: HandRole;
+  /** Display name for the recorded sign (defaults to an auto-generated one). */
+  signName?: string;
+  /** Stamp the sign as the reserved wake/lock control sign. */
+  reserved?: 'wake' | 'lock';
+  /** Stamp the sign with a control action. */
+  action?: ActionType;
 }
 
 interface RecordSignState {
@@ -32,7 +39,14 @@ const TARGET_FRAMES = 40;
 const COUNTDOWN_SECONDS = 3;
 const MIN_CONFIDENCE = 0.5;
 
-export function RecordSign({ onSignRecorded, onCancel, initialHandRole = 'right' }: RecordSignProps) {
+export function RecordSign({
+  onSignRecorded,
+  onCancel,
+  initialHandRole = 'right',
+  signName,
+  reserved,
+  action,
+}: RecordSignProps) {
   const [state, setState] = useState<RecordSignState>({
     status: 'idle',
     frame: 0,
@@ -41,44 +55,39 @@ export function RecordSign({ onSignRecorded, onCancel, initialHandRole = 'right'
     capturedFrames: [],
   });
   const [handRole, setHandRole] = useState<HandRole>(initialHandRole);
-  const rafRef = useRef<number | null>(null);
 
-  // Clean up on unmount
+  // Latest status/handRole for the tracker callback (stable identity, so the
+  // frame loop never restarts because of a re-render).
+  const statusRef = useRef(state.status);
+  const handRoleRef = useRef(handRole);
   useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-      }
-    };
+    statusRef.current = state.status;
+  }, [state.status]);
+  useEffect(() => {
+    handRoleRef.current = handRole;
+  }, [handRole]);
+
+  // Capture frames from the camera tracker while recording.
+  const handleResult = useCallback((result: TrackerResult) => {
+    if (statusRef.current !== 'recording') return;
+
+    const wanted = handRoleRef.current === 'right' ? 'Right' : 'Left';
+    const matchingHand = result.hands.find((h) => h.handedness === wanted);
+    if (matchingHand && matchingHand.confidence >= MIN_CONFIDENCE) {
+      setState((prev) => {
+        if (prev.status !== 'recording') return prev;
+        return {
+          ...prev,
+          capturedFrames: [...prev.capturedFrames, {
+            landmarks: matchingHand.landmarks,
+            confidence: matchingHand.confidence,
+            timestamp: result.timestamp,
+          }],
+          frame: prev.capturedFrames.length + 1,
+        };
+      });
+    }
   }, []);
-
-  // Listen for landmarks from camera tracker
-  useEffect(() => {
-    if (!window.electronAPI) return;
-
-    const unsub = window.electronAPI.on(
-      'hand-landmarks',
-      (...args: unknown[]) => {
-        const payload = args[1] as { hands: Array<{ handedness: string; landmarks: number[]; confidence: number; wrist: { x: number; y: number } }>; timestamp: number };
-        if (state.status !== 'recording') return;
-
-        const hands = payload.hands;
-        const matchingHand = hands.find((h) => h.handedness === handRole);
-        if (matchingHand && matchingHand.confidence >= MIN_CONFIDENCE) {
-          setState((prev) => ({
-            ...prev,
-            capturedFrames: [...prev.capturedFrames, {
-              landmarks: matchingHand.landmarks,
-              confidence: matchingHand.confidence,
-              timestamp: payload.timestamp,
-            }],
-            frame: prev.capturedFrames.length + 1,
-          }));
-        }
-      }
-    );
-    return unsub;
-  }, [state.status, handRole]);
 
   const startRecording = useCallback(() => {
     setState({
@@ -118,13 +127,16 @@ export function RecordSign({ onSignRecorded, onCancel, initialHandRole = 'right'
 
     const sign: Sign = {
       id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 11)}`,
-      name: `Sign ${Date.now().toString(36).slice(2, 6)}`,
+      name: signName ?? `Sign ${Date.now().toString(36).slice(2, 6)}`,
       samples: validFrames.map((f, _i) => ({
         landmarks: f.landmarks,
         confidence: f.confidence,
         timestamp: f.timestamp,
       })),
       handRole,
+      // Reserved signs (wake/lock) and action signs are mutually exclusive.
+      reserved,
+      action: reserved ? undefined : action,
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -137,30 +149,43 @@ export function RecordSign({ onSignRecorded, onCancel, initialHandRole = 'right'
       message: 'Sign recorded!',
       capturedFrames: [],
     });
-  }, [state, handRole, onSignRecorded]);
+  }, [state, handRole, onSignRecorded, signName, reserved, action]);
 
-  // Countdown and recording frame loop
+  // Latest completeRecording for the completion effect below. Kept in a ref
+  // because completeRecording's identity changes on every state update —
+  // the countdown effect must not depend on it, or its own setState calls
+  // would reset the timer forever (countdown stuck at "3...").
+  const completeRecordingRef = useRef(completeRecording);
   useEffect(() => {
-    if (state.status === 'countdown') {
-      let seconds = COUNTDOWN_SECONDS;
-      setState((prev) => ({ ...prev, message: `${seconds}...` }));
+    completeRecordingRef.current = completeRecording;
+  });
 
-      const interval = setInterval(() => {
-        seconds -= 1;
-        if (seconds > 0) {
-          setState((prev) => ({ ...prev, message: `${seconds}...` }));
-        } else {
-          setState((prev) => ({ ...prev, status: 'recording', frame: 0, message: 'Hold the sign steadily...' }));
-        }
-      }, 1000);
+  // Countdown — depends only on status so state updates can't reset it.
+  useEffect(() => {
+    if (state.status !== 'countdown') return;
 
-      return () => clearInterval(interval);
-    }
+    let seconds = COUNTDOWN_SECONDS;
+    setState((prev) => ({ ...prev, message: `${seconds}...` }));
 
+    const interval = setInterval(() => {
+      seconds -= 1;
+      if (seconds > 0) {
+        setState((prev) => ({ ...prev, message: `${seconds}...` }));
+      } else {
+        clearInterval(interval);
+        setState((prev) => ({ ...prev, status: 'recording', frame: 0, message: 'Hold the sign steadily...' }));
+      }
+    }, 1000);
+
+    return () => clearInterval(interval);
+  }, [state.status]);
+
+  // Auto-complete once enough frames are captured.
+  useEffect(() => {
     if (state.status === 'recording' && state.frame >= state.targetFrames) {
-      completeRecording();
+      completeRecordingRef.current();
     }
-  }, [state.status, state.frame, state.targetFrames, completeRecording]);
+  }, [state.status, state.frame, state.targetFrames]);
 
   const progress = state.targetFrames > 0 ? (state.frame / state.targetFrames) * 100 : 0;
 
@@ -185,6 +210,21 @@ export function RecordSign({ onSignRecorded, onCancel, initialHandRole = 'right'
           ? 'Sign captured successfully!'
           : 'Recording failed — try again.'}
       </p>
+
+      <div style={{ height: 320, marginBottom: 16, borderRadius: 8, overflow: 'hidden', border: '1px solid #e2e8f0' }}>
+        <CameraTracker
+          autoStart
+          config={{
+            modelPath: './models/hand_landmarker.task',
+            wasmBasePath: './models/',
+            numHands: 2,
+            minDetectionConfidence: 0.5,
+            minPresenceConfidence: 0.5,
+            minTrackingConfidence: 0.5,
+          }}
+          onResult={handleResult}
+        />
+      </div>
 
       {state.status === 'idle' && (
         <div style={{ marginBottom: 16 }}>

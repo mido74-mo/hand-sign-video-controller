@@ -46,6 +46,38 @@ interface VideoPlayerProps {
 
 const VIDEO_EXTENSIONS = ['mp4', 'webm', 'ogg', 'mkv', 'avi', 'mov', 'flv', 'wmv'];
 
+/**
+ * Convert a local filesystem path to a media:// URL served by the main
+ * process. Existing URL schemes (blob:, media:, http:, file:, data:, ...)
+ * pass through unchanged. POSIX absolute paths and Windows drive paths are
+ * encoded segment-wise so spaces and other special characters are safe.
+ */
+export function toMediaUrl(fsPath: string): string {
+  // Windows drive path, e.g. C:\Users\me\clip 1.mp4 -> media:///C:/Users/...
+  if (/^[a-zA-Z]:[\\/]/.test(fsPath)) {
+    const normalized = '/' + fsPath.replace(/\\/g, '/');
+    const encoded = normalized
+      .split('/')
+      .map((segment, i) => (i === 1 ? segment : encodeURIComponent(segment)))
+      .join('/');
+    return 'media://' + encoded;
+  }
+
+  // Any other URL scheme (blob:, media:, http:, https:, file:, data:) passes through.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(fsPath)) {
+    return fsPath;
+  }
+
+  if (!fsPath.startsWith('/')) return fsPath;
+  return (
+    'media://' +
+    fsPath
+      .split('/')
+      .map(encodeURIComponent)
+      .join('/')
+  );
+}
+
 const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
   function VideoPlayer({
     onVideoLoaded,
@@ -59,6 +91,7 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
     const [duration, setDuration] = useState(0);
     const [volume, setVolumeState] = useState(1);
     const [playbackRate, setPlaybackRate] = useState(1);
+    const [isMuted, setIsMuted] = useState(true);
     const [isLoaded, setIsLoaded] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [hover, setHover] = useState(false);
@@ -72,6 +105,10 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
         setDuration(video.duration);
         setIsLoaded(true);
         setError(null);
+        setCurrentTime(video.currentTime);
+        setVolumeState(video.volume);
+        setPlaybackRate(video.playbackRate);
+        setIsMuted(video.muted);
         if (onVideoLoaded && videoPath) {
           onVideoLoaded(videoPath);
         }
@@ -91,6 +128,11 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
         onPlaybackStateChange?.(false);
       };
 
+      const handleVolumeChange = () => {
+        setVolumeState(video.volume);
+        setIsMuted(video.muted);
+      };
+
       const handleError = () => {
         setError(video.error?.message || 'Unknown video error');
         setIsLoaded(false);
@@ -105,6 +147,7 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
       video.addEventListener('timeupdate', handleTimeUpdate);
       video.addEventListener('play', handlePlay);
       video.addEventListener('pause', handlePause);
+      video.addEventListener('volumechange', handleVolumeChange);
       video.addEventListener('error', handleError);
       video.addEventListener('ended', handleEnded);
 
@@ -113,6 +156,7 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
         video.removeEventListener('timeupdate', handleTimeUpdate);
         video.removeEventListener('play', handlePlay);
         video.removeEventListener('pause', handlePause);
+        video.removeEventListener('volumechange', handleVolumeChange);
         video.removeEventListener('error', handleError);
         video.removeEventListener('ended', handleEnded);
       };
@@ -123,44 +167,81 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
       const video = videoRef.current;
       if (!video) return;
       if (video.paused || video.ended) {
-        video.play().catch(() => {});
+        setIsPlaying(true);
+        video.play().catch(() => setIsPlaying(false));
       } else {
         video.pause();
+        setIsPlaying(false);
       }
     }, []);
 
     const seekTo = useCallback((seconds: number) => {
       const video = videoRef.current;
-      if (!video || !video.duration) return;
-      video.currentTime = Math.max(0, Math.min(seconds, video.duration));
+      if (!video || !Number.isFinite(video.duration) || !video.duration) return;
+      const target = Math.max(0, Math.min(seconds, video.duration));
+      video.currentTime = target;
+      setCurrentTime(target);
     }, []);
 
     const seekByStep = useCallback((stepSeconds: number, direction: 'forward' | 'backward') => {
       const video = videoRef.current;
-      if (!video || !video.duration) return;
+      if (!video || !Number.isFinite(video.duration) || !video.duration) return;
       const delta = direction === 'forward' ? stepSeconds : -stepSeconds;
-      video.currentTime = Math.max(0, Math.min(video.currentTime + delta, video.duration));
+      const target = Math.max(0, Math.min(video.currentTime + delta, video.duration));
+      video.currentTime = target;
+      setCurrentTime(target);
     }, []);
 
-    const setVolumeLevel = useCallback((val: number) => {
+    const seekForward = useCallback((stepSeconds = 10) => {
+      seekByStep(stepSeconds, 'forward');
+    }, [seekByStep]);
+
+    const seekBackward = useCallback((stepSeconds = 10) => {
+      seekByStep(stepSeconds, 'backward');
+    }, [seekByStep]);
+
+    const applyVolume = useCallback((val: number, unmute: boolean) => {
       const video = videoRef.current;
       if (!video) return;
       video.volume = Math.max(0, Math.min(1, val));
+      if (unmute) video.muted = false;
       setVolumeState(video.volume);
+      setIsMuted(video.muted);
     }, []);
+
+    const setVolumeLevel = useCallback((val: number) => {
+      applyVolume(val, true);
+    }, [applyVolume]);
+
+    const adjustVolume = useCallback((delta: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      applyVolume(video.volume + delta, true);
+    }, [applyVolume]);
 
     const toggleMute = useCallback(() => {
       const video = videoRef.current;
       if (!video) return;
       video.muted = !video.muted;
+      setIsMuted(video.muted);
     }, []);
 
-    const setRate = useCallback((rate: number) => {
+    const applyRate = useCallback((rate: number) => {
       const video = videoRef.current;
       if (!video) return;
       video.playbackRate = Math.max(0.5, Math.min(2, rate));
       setPlaybackRate(video.playbackRate);
     }, []);
+
+    const setRate = useCallback((rate: number) => {
+      applyRate(rate);
+    }, [applyRate]);
+
+    const adjustRate = useCallback((delta: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      applyRate(video.playbackRate + delta);
+    }, [applyRate]);
 
     const toggleFullscreen = useCallback(() => {
       const video = videoRef.current;
@@ -176,11 +257,17 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
       setVideoPath(path);
       setError(null);
       setIsLoaded(false);
+      setCurrentTime(0);
+      setDuration(0);
       const video = videoRef.current;
       if (video) {
-        video.src = path;
+        video.src = toMediaUrl(path);
         video.load();
-        video.play().catch(() => {});
+        setIsPlaying(false);
+        video
+          .play()
+          .then(() => setIsPlaying(true))
+          .catch(() => {});
       }
     }, []);
 
@@ -188,88 +275,19 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
     useImperativeHandle(
       ref,
       () => ({
-        playPause: () => {
-          const video = videoRef.current;
-          if (!video) return;
-          if (video.paused || video.ended) {
-            video.play().catch(() => {});
-          } else {
-            video.pause();
-          }
-        },
-        muteUnmute: () => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.muted = !video.muted;
-        },
-        fullscreen: () => {
-          const video = videoRef.current;
-          if (!video) return;
-          if (!document.fullscreenElement) {
-            video.requestFullscreen().catch(() => {});
-          } else {
-            document.exitFullscreen();
-          }
-        },
-        seekForward: (stepSeconds = 10) => {
-          const video = videoRef.current;
-          if (!video || !video.duration) return;
-          video.currentTime = Math.min(video.currentTime + stepSeconds, video.duration);
-        },
-        seekBackward: (stepSeconds = 10) => {
-          const video = videoRef.current;
-          if (!video || !video.duration) return;
-          video.currentTime = Math.max(video.currentTime - stepSeconds, 0);
-        },
-        volumeUp: (step = 0.1) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.volume = Math.min(video.volume + step, 1);
-          video.muted = false;
-        },
-        volumeDown: (step = 0.1) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.volume = Math.max(video.volume - step, 0);
-          video.muted = false;
-        },
-        rateUp: (step = 0.25) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.playbackRate = Math.min(video.playbackRate + step, 2);
-        },
-        rateDown: (step = 0.25) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.playbackRate = Math.max(video.playbackRate - step, 0.5);
-        },
-        seekTo: (seconds: number) => {
-          const video = videoRef.current;
-          if (!video || !video.duration) return;
-          video.currentTime = Math.max(0, Math.min(seconds, video.duration));
-        },
-        setVolume: (level: number) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.volume = Math.max(0, Math.min(1, level));
-          video.muted = false;
-        },
-        setRate: (rate: number) => {
-          const video = videoRef.current;
-          if (!video) return;
-          video.playbackRate = Math.max(0.5, Math.min(2, rate));
-        },
-        loadVideo: (path: string) => {
-          setVideoPath(path);
-          setError(null);
-          setIsLoaded(false);
-          const video = videoRef.current;
-          if (video) {
-            video.src = path;
-            video.load();
-            video.play().catch(() => {});
-          }
-        },
+        playPause: togglePlay,
+        muteUnmute: toggleMute,
+        fullscreen: toggleFullscreen,
+        seekForward,
+        seekBackward,
+        volumeUp: (step = 0.1) => adjustVolume(step),
+        volumeDown: (step = 0.1) => adjustVolume(-step),
+        rateUp: (step = 0.25) => adjustRate(step),
+        rateDown: (step = 0.25) => adjustRate(-step),
+        seekTo,
+        setVolume: (level: number) => applyVolume(level, true),
+        setRate,
+        loadVideo: loadVideoPath,
         // --- Getters for continuous control engine ---
         getCurrentTime: () => {
           const video = videoRef.current;
@@ -277,7 +295,7 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
         },
         getDuration: () => {
           const video = videoRef.current;
-          return video ? video.duration : 0;
+          return video && Number.isFinite(video.duration) ? video.duration : 0;
         },
         getVolume: () => {
           const video = videoRef.current;
@@ -292,7 +310,19 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
           return video ? video.paused : true;
         },
       }),
-      []
+      [
+        togglePlay,
+        toggleMute,
+        toggleFullscreen,
+        seekForward,
+        seekBackward,
+        adjustVolume,
+        adjustRate,
+        seekTo,
+        applyVolume,
+        setRate,
+        loadVideoPath,
+      ]
     );
 
     const openFileDialog = async () => {
@@ -300,11 +330,15 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
         fileInputRef.current?.click();
         return;
       }
-      const result = (await window.electronAPI.invoke(
-        'video:open-file-dialog'
-      )) as { success: boolean; path: string | null };
-      if (result.success && result.path) {
-        loadVideoPath(result.path);
+      try {
+        const result = (await window.electronAPI.invoke(
+          'video:open-file-dialog'
+        )) as { success: boolean; path: string | null } | null | undefined;
+        if (result?.success && result.path) {
+          loadVideoPath(result.path);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Failed to open file dialog');
       }
     };
 
@@ -313,6 +347,8 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
       if (!file) return;
       const url = URL.createObjectURL(file);
       loadVideoPath(url);
+      // Allow picking the same file again to reload it.
+      e.target.value = '';
     };
 
     // --- Format time ---
@@ -401,7 +437,10 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
               display: 'block',
             }}
             preload="metadata"
-            src={videoPath || undefined}
+            // No src binding: the source is set imperatively in loadVideoPath
+            // (media:// for native-dialog paths, blob: for drag-drop/input).
+            // Binding src to the raw filesystem path here would let React
+            // overwrite it on re-render and break loading.
           />
           {hover && !isLoaded && (
             <div style={{ color: '#94a3b8', fontSize: 13 }}>Drop video file here</div>
@@ -509,9 +548,9 @@ const VideoPlayer = forwardRef<VideoPlayerMethods, VideoPlayerProps>(
               color: '#cbd5e1',
               cursor: 'pointer',
             }}
-            title="Mute"
+            title={isMuted ? 'Unmute' : 'Mute'}
           >
-            🔊
+            {isMuted ? '🔇' : '🔊'}
           </button>
 
           {/* Volume */}

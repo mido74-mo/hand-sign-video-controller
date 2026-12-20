@@ -21,6 +21,8 @@ const ACTIONS: ActionType[] = [
   'seek-backward',
   'speed-up',
   'speed-down',
+  'volume-up',
+  'volume-down',
   'hold-speed',
   'scrub',
   'volume',
@@ -70,8 +72,27 @@ function SignManager() {
   };
 
   // Action currently assigned to a sign (one sign per action enforced).
-  const actionTakenBy = new Map<string, string>();
-  for (const m of mappings) actionTakenBy.set(m.action, m.signId);
+  // Reserved signs (wake/lock) and orphaned/unknown mappings are ignored.
+  const reservedIds = new Set(signs.filter((s) => s.reserved).map((s) => s.id));
+  const signIds = new Set(signs.map((s) => s.id));
+  const isKnownAction = (value: unknown): value is ActionType =>
+    typeof value === 'string' && (ACTIONS as string[]).includes(value);
+  const activeMappings = mappings.filter(
+    (m) => signIds.has(m.signId) && !reservedIds.has(m.signId) && isKnownAction(m.action)
+  );
+  const actionBySign = new Map<string, ActionType>();
+  for (const m of activeMappings) actionBySign.set(m.signId, m.action);
+  // Mirror App's fallback to the action stamped on the sign (wizard
+  // recordings) when no explicit mapping exists, so one sign per action is
+  // enforced across both sources.
+  for (const sign of signs) {
+    if (reservedIds.has(sign.id) || actionBySign.has(sign.id)) continue;
+    if (isKnownAction(sign.action)) actionBySign.set(sign.id, sign.action);
+  }
+  const actionTakenBy = new Map<ActionType, string>();
+  for (const [signId, action] of actionBySign) {
+    if (!actionTakenBy.has(action)) actionTakenBy.set(action, signId);
+  }
 
   // Conflict map: signId -> array of conflicting signIds
   const conflictMap = new Map<string, string[]>();
@@ -106,27 +127,55 @@ function SignManager() {
   const handleDelete = async (id: string) => {
     if (!window.confirm('Delete this sign?')) return;
     deleteSign(id);
+    // Remove any action mappings that pointed at the deleted sign.
+    const remaining = loadMappings().filter((m) => m.signId !== id);
+    saveMappings(remaining);
     await load();
     notify('Deleted');
   };
 
   const handleAssign = (id: string) => {
+    const sign = signs.find((s) => s.id === id);
+    if (sign?.reserved) return;
     setAssigningId(id);
     setAssignAction(null);
   };
 
   const saveAssign = async () => {
     if (!assigningId || !assignAction) return;
+    const sign = signs.find((s) => s.id === assigningId);
+    if (!sign || sign.reserved) {
+      notify('Reserved signs cannot have actions', 'error');
+      return;
+    }
     // One sign per action: reject if action already assigned to a different sign.
+    if (!isKnownAction(assignAction)) {
+      notify('Unknown action', 'error');
+      return;
+    }
     const owner = actionTakenBy.get(assignAction);
     if (owner && owner !== assigningId) {
       const ownerSign = signs.find((s) => s.id === owner);
       notify(`Already assigned to "${ownerSign?.name}"`, 'error');
       return;
     }
-    const next = mappings.filter((m) => m.signId !== assigningId);
-    if (assignAction) next.push({ signId: assigningId, action: assignAction });
+    const next = loadMappings().filter(
+      (m) => m.signId !== assigningId && m.action !== assignAction
+    );
+    next.push({ signId: assigningId, action: assignAction });
     saveMappings(next);
+    // The mapping is the source of truth; clear any wizard-stamped action on
+    // this sign and on any duplicate stamped signs so the two cannot disagree.
+    for (const other of loadSigns()) {
+      if (
+        other.id !== assigningId &&
+        !other.reserved &&
+        other.action === assignAction
+      ) {
+        updateSign(other.id, { action: undefined });
+      }
+    }
+    if (sign.action !== undefined) updateSign(assigningId, { action: undefined });
     setAssigningId(null);
     setAssignAction(null);
     await load();
@@ -134,8 +183,10 @@ function SignManager() {
   };
 
   const clearAssign = async (id: string) => {
-    const next = mappings.filter((m) => m.signId !== id);
+    const next = loadMappings().filter((m) => m.signId !== id);
     saveMappings(next);
+    const sign = signs.find((s) => s.id === id);
+    if (sign?.action !== undefined) updateSign(id, { action: undefined });
     await load();
     notify('Action cleared');
   };
@@ -264,7 +315,9 @@ function SignManager() {
                   {sign.reserved === 'lock' ? ' (lock)' : ''}
                 </td>
                 <td style={{ padding: 8 }}>
-                  {assigningId === sign.id ? (
+                  {sign.reserved ? (
+                    <span style={{ color: '#64748b', fontSize: 12 }}>reserved</span>
+                  ) : assigningId === sign.id ? (
                     <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
                       <select
                         value={assignAction ?? ''}
@@ -296,9 +349,9 @@ function SignManager() {
                     </div>
                   ) : (
                     <>
-                      {mappings.find((m) => m.signId === sign.id)?.action ? (
+                      {actionBySign.has(sign.id) ? (
                         <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          {ACTION_LABELS[mappings.find((m) => m.signId === sign.id)!.action]}
+                          {ACTION_LABELS[actionBySign.get(sign.id)!]}
                           {' · '}
                           <button onClick={() => clearAssign(sign.id)} style={{ background: 'none', border: 'none', color: '#b45309', cursor: 'pointer', fontSize: 12 }}>
                             clear

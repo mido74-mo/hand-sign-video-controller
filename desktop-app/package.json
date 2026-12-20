@@ -3,35 +3,28 @@
   "productName": "Hand Sign Video Controller",
   "version": "1.0.0",
   "description": "Control local videos with custom hand signs via webcam — Electron desktop app",
-  "main": "electron/main.js",
+  "main": "electron/dist/main.js",
   "scripts": {
-    "dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "dev": "tsc -p tsconfig.node.json && concurrently \"vite\" \"wait-on http://localhost:5173 && VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
     "build": "vite build && tsc -p tsconfig.node.json",
     "test": "vitest run",
     "lint": "eslint . --max-warnings 0",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
-    "package": "electron-builder"
+    "package": "npm run build && electron-builder"
   },
   "build": {
     "appId": "com.hand-sign-video.controller",
     "productName": "Hand Sign Video Controller",
     "directories": {
-      "app": "dist",
+      "output": "release",
       "buildResources": "build"
     },
     "files": [
-      "src/**/*",
-      "public/**/*",
-      "electron/main.js",
-      "electron/preload.js"
-    ],
-    "extraResources": [
-      {
-        "from": "public/models",
-        "to": "models",
-        "filter": ["**/*"]
-      }
+      "dist/**/*",
+      "electron/dist/main.js",
+      "electron/dist/preload.js",
+      "package.json"
     ],
     "win": {
       "target": "nsis"

@@ -49,48 +49,93 @@ export class SignSmoother {
 
   /**
    * Feed one frame's match result. Returns the sign id to emit, or null.
+   *
+   * Uses a majority vote over the trailing window so a single missed frame or
+   * a one-frame wrong-sign flicker does not break a held sign. The latch is
+   * released when the sign loses majority support in the window.
    */
   observe(signId: string | null, timestamp: number = Date.now()): string | null {
     this.window.push({ signId, timestamp });
-    if (this.window.length > this.options.windowSize) {
+    while (this.window.length > this.options.windowSize) {
       this.window.shift();
     }
 
-    // If tracking lost / no match, reset confirmation.
-    if (signId === null) {
+    // Count matches per sign in the trailing window (nulls are "no match").
+    const counts = new Map<string, number>();
+    for (const o of this.window) {
+      if (o.signId !== null) {
+        counts.set(o.signId, (counts.get(o.signId) ?? 0) + 1);
+      }
+    }
+
+    // If the tracked sign has drained completely from the window, clear all
+    // state so the next performance starts fresh.
+    if (this.currentSignId !== null && !counts.has(this.currentSignId)) {
       this.currentSignId = null;
       this.confirmStartTime = null;
+      this.emittedSignId = null;
+      this.emissionTimestamp = null;
+    }
+
+    // Pick the sign with the most matches in the window. Tie-break in favor
+    // of the current candidate, then the sign observed on this frame.
+    let leader: string | null = null;
+    let leaderCount = 0;
+    for (const [id, count] of counts) {
+      if (count > leaderCount) {
+        leader = id;
+        leaderCount = count;
+      }
+    }
+    if (leaderCount > 0) {
+      if (
+        this.currentSignId !== null &&
+        counts.get(this.currentSignId) === leaderCount
+      ) {
+        leader = this.currentSignId;
+      } else if (signId !== null && counts.get(signId) === leaderCount) {
+        leader = signId;
+      }
+    }
+
+    if (leader !== this.currentSignId) {
+      // Majority moved to a different sign (or drained away): release the
+      // previous latch and start a fresh hold period for the new candidate.
+      if (this.emittedSignId !== null) {
+        this.emittedSignId = null;
+        this.emissionTimestamp = null;
+      }
+      this.currentSignId = leader;
+      this.confirmStartTime = leader === null ? null : timestamp;
+    }
+
+    if (leader === null) {
       return null;
     }
 
-    // If a different sign is now being matched, restart confirmation.
-    if (this.currentSignId !== signId) {
-      this.currentSignId = signId;
-      this.confirmStartTime = timestamp;
+    if (leaderCount < this.options.requiredMatches) {
+      // Not enough support yet. If this sign was previously emitted, treat
+      // the drop as a release and require a fresh hold once support returns.
+      if (this.emittedSignId !== null) {
+        this.emittedSignId = null;
+        this.emissionTimestamp = null;
+        this.currentSignId = null;
+        this.confirmStartTime = null;
+      }
       return null;
     }
 
-    // Same sign as before: check if we have enough matches in the window.
-    const matchCount = this.window.filter((o) => o.signId === signId).length;
-    if (matchCount < this.options.requiredMatches) {
-      return null;
-    }
-
-    // We have a majority. Now enforce the hold time.
     const start = this.confirmStartTime ?? timestamp;
     if (timestamp - start < this.options.holdTimeMs) {
       return null;
     }
 
-    // Emit once per hold period.
-    if (this.emittedSignId !== signId) {
-      this.emittedSignId = signId;
+    if (this.emittedSignId !== this.currentSignId) {
+      this.emittedSignId = this.currentSignId;
       this.emissionTimestamp = timestamp;
-      return signId;
     }
 
-    // Continuing to hold the same emitted sign.
-    return signId;
+    return this.currentSignId;
   }
 
   /** Call when the held sign is released (no longer matched). Resets emission. */
@@ -98,6 +143,10 @@ export class SignSmoother {
     if (this.emittedSignId === signId) {
       this.emittedSignId = null;
       this.emissionTimestamp = null;
+    }
+    if (this.currentSignId === signId) {
+      this.currentSignId = null;
+      this.confirmStartTime = null;
     }
   }
 

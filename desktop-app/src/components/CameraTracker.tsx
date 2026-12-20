@@ -6,8 +6,8 @@
  * Each detected hand is normalized into a 63-value pose vector and labeled
  * Left/Right.
  *
- * Emits HAND_LANDMARKS events via window.electronAPI when available, and
- * renders a debug overlay showing wrist positions for each detected hand.
+ * Delivers each frame's tracked hands to the parent via the `onResult`
+ * callback, and renders a status overlay.
  */
 
 import React, {
@@ -19,6 +19,7 @@ import React, {
 import {
   FilesetResolver,
   HandLandmarker,
+  type HandLandmarkerOptions,
 } from '@mediapipe/tasks-vision';
 import {
   normalizeLandmarks,
@@ -59,22 +60,35 @@ export const DEFAULT_TRACKER_CONFIG: TrackerConfig = {
   minTrackingConfidence: 0.5,
 };
 
+// Cache the WASM fileset across mounts: forVisionTasks injects <script>
+// tags into the DOM on every call, which otherwise piles up duplicates
+// whenever this component remounts.
+type VisionFileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
+let visionFilesetPromise: Promise<VisionFileset> | null = null;
+
 interface CameraTrackerProps {
   config?: Partial<TrackerConfig>;
   onResult?: (result: TrackerResult) => void;
   onCameraStatus?: (active: boolean, error?: string) => void;
+  /** Start the camera automatically once the tracker is ready. */
+  autoStart?: boolean;
+  /** When true, ensure tracking runs whenever camera/control is enabled. */
+  controlActive?: boolean;
 }
 
 export function CameraTracker({
   config = {},
   onResult,
   onCameraStatus,
+  autoStart = false,
+  controlActive = false,
 }: CameraTrackerProps) {
   const [isRunning, setIsRunning] = useState(false);
   const [cameraStatus, setCameraStatus] = useState<
     'idle' | 'starting' | 'active' | 'error'
   >('idle');
   const [cameraError, setCameraError] = useState<string | undefined>(undefined);
+  const [initAttempt, setInitAttempt] = useState(0);
   const [handsCount, setHandsCount] = useState(0);
   const [fps, setFps] = useState(0);
 
@@ -85,6 +99,23 @@ export function CameraTracker({
   const rafRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastProcessTimeRef = useRef<number>(0);
   const _lastHandsVisibleRef = useRef<boolean>(false);
+  // Loop-running flag kept in a ref: the frame loop must not depend on React
+  // state captured in closures (state updates are async, so a state check at
+  // loop-start time always sees the stale value).
+  const runningRef = useRef<boolean>(false);
+  // Guards for async start/stop races and unmount.
+  const mountedRef = useRef<boolean>(true);
+  const sessionRef = useRef<number>(0);
+  // Latest callbacks, read by the frame loop so it never needs to restart
+  // when the parent passes a new inline function.
+  const onResultRef = useRef(onResult);
+  const onCameraStatusRef = useRef(onCameraStatus);
+  useEffect(() => {
+    onResultRef.current = onResult;
+  }, [onResult]);
+  useEffect(() => {
+    onCameraStatusRef.current = onCameraStatus;
+  }, [onCameraStatus]);
 
   const cfg: TrackerConfig = { ...DEFAULT_TRACKER_CONFIG, ...config };
 
@@ -101,33 +132,55 @@ export function CameraTracker({
     const initTracker = async () => {
       setCameraStatus('starting');
       try {
-        const wasmFileset = await FilesetResolver.forVisionTasks(
+        visionFilesetPromise ??= FilesetResolver.forVisionTasks(
           cfg.wasmBasePath
-        );
-        const landmarker = await HandLandmarker.createFromOptions(
-          wasmFileset,
-          {
-            runningMode: 'VIDEO',
-            numHands: cfg.numHands,
-            minHandDetectionConfidence: cfg.minDetectionConfidence,
-            minHandPresenceConfidence: cfg.minPresenceConfidence,
-            minTrackingConfidence: cfg.minTrackingConfidence,
-          }
-        );
-        if (mounted) {
+        ).catch((err) => {
+          visionFilesetPromise = null;
+          throw err;
+        });
+        const wasmFileset = await visionFilesetPromise;
+
+        const buildOptions = (delegate: 'GPU' | 'CPU'): HandLandmarkerOptions => ({
+          baseOptions: {
+            modelAssetPath: cfg.modelPath,
+            delegate,
+          },
+          runningMode: 'VIDEO',
+          numHands: cfg.numHands,
+          minHandDetectionConfidence: cfg.minDetectionConfidence,
+          minHandPresenceConfidence: cfg.minPresenceConfidence,
+          minTrackingConfidence: cfg.minTrackingConfidence,
+        });
+
+        // Prefer the GPU delegate (much faster detection); fall back to CPU
+        // where WebGL/GPU delegation is unavailable or broken.
+        let landmarker: HandLandmarker;
+        try {
+          landmarker = await HandLandmarker.createFromOptions(
+            wasmFileset,
+            buildOptions('GPU')
+          );
+        } catch {
+          landmarker = await HandLandmarker.createFromOptions(
+            wasmFileset,
+            buildOptions('CPU')
+          );
+        }
+        if (mounted && mountedRef.current) {
+          const previous = trackerRef.current;
           trackerRef.current = landmarker;
+          if (previous && previous !== landmarker) previous.close();
           setCameraStatus('active');
+        } else {
+          landmarker.close();
         }
       } catch (err) {
-        if (mounted) {
+        if (mounted && mountedRef.current) {
+          const message = err instanceof Error ? err.message : 'MediaPipe init failed';
           setCameraStatus('error');
-          setCameraError(
-            err instanceof Error ? err.message : 'MediaPipe init failed'
-          );
+          setCameraError(message);
           setIsRunning(false);
-          if (onCameraStatus) {
-            onCameraStatus(false, cameraError);
-          }
+          onCameraStatusRef.current?.(false, message);
         }
       }
     };
@@ -136,45 +189,84 @@ export function CameraTracker({
     return () => {
       mounted = false;
     };
-  }, [cfg.wasmBasePath, cfg.numHands, cfg.minDetectionConfidence, cfg.minPresenceConfidence, cfg.minTrackingConfidence]);
+  }, [initAttempt, cfg.wasmBasePath, cfg.modelPath, cfg.numHands, cfg.minDetectionConfidence, cfg.minPresenceConfidence, cfg.minTrackingConfidence]);
+
+  // Retry after an error. If the landmarker is already available (for example
+  // getUserMedia failed), just return to the ready state so tracking restarts;
+  // otherwise rerun MediaPipe initialization.
+  const retryCamera = useCallback(() => {
+    setCameraError(undefined);
+    if (trackerRef.current) {
+      setCameraStatus('active');
+      return;
+    }
+    setCameraStatus('starting');
+    setInitAttempt((attempt) => attempt + 1);
+  }, []);
 
   // Start / stop camera
   const startTracking = useCallback(async () => {
+    if (runningRef.current) return;
     if (!trackerRef.current) {
       setCameraError('Tracker not initialized');
       setCameraStatus('error');
       return;
     }
+    runningRef.current = true;
+    const token = ++sessionRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: 640, height: 480 },
       });
+      // Cancelled (stop/unmount) while getUserMedia was pending.
+      if (token !== sessionRef.current || !mountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       streamRef.current = stream;
       const video = videoRef.current;
       if (video) {
         video.srcObject = stream;
         await video.play();
+        // Cancelled while video.play() was pending.
+        if (token !== sessionRef.current || !mountedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          if (streamRef.current === stream) streamRef.current = null;
+          if (video.srcObject === stream) video.srcObject = null;
+          return;
+        }
       }
       setIsRunning(true);
       setCameraError(undefined);
       lastProcessTimeRef.current = performance.now();
       scheduleFrame();
-      if (onCameraStatus) {
-        onCameraStatus(true, undefined);
-      }
+      onCameraStatusRef.current?.(true, undefined);
     } catch (err) {
-      setCameraStatus('error');
-      setCameraError(
-        err instanceof Error ? err.message : 'Camera start failed'
-      );
-      setIsRunning(false);
-      if (onCameraStatus) {
-        onCameraStatus(false, err instanceof Error ? err.message : 'Unknown error');
+      // Ignore stale errors from a cancelled/unmounted start attempt.
+      if (token !== sessionRef.current || !mountedRef.current) return;
+      // Release any stream acquired before the failure so the camera light
+      // does not stay on after a rejected video.play() or setup error.
+      const stream = streamRef.current;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
       }
+      const video = videoRef.current;
+      if (video && stream && video.srcObject === stream) {
+        video.srcObject = null;
+      }
+      runningRef.current = false;
+      const message = err instanceof Error ? err.message : 'Camera start failed';
+      setCameraStatus('error');
+      setCameraError(message);
+      setIsRunning(false);
+      onCameraStatusRef.current?.(false, message);
     }
-  }, [trackerRef.current, onCameraStatus]);
+  }, []);
 
   const stopTracking = useCallback(() => {
+    sessionRef.current += 1;
+    runningRef.current = false;
     setIsRunning(false);
     if (rafRef.current !== null) {
       clearTimeout(rafRef.current);
@@ -191,14 +283,12 @@ export function CameraTracker({
     setHandsCount(0);
     setFps(0);
     _lastHandsVisibleRef.current = false;
-    if (onCameraStatus) {
-      onCameraStatus(false, undefined);
-    }
-  }, [onCameraStatus]);
+    onCameraStatusRef.current?.(false, undefined);
+  }, []);
 
-  // Frame scheduling with adaptive fps
+  // Frame scheduling with adaptive fps.
   const scheduleFrame = useCallback(() => {
-    if (!isRunning) return;
+    if (!runningRef.current) return;
     const now = performance.now();
     const minInterval = getFrameIntervalMs();
     const elapsed = now - lastProcessTimeRef.current;
@@ -206,14 +296,12 @@ export function CameraTracker({
     rafRef.current = setTimeout(() => {
       lastProcessTimeRef.current = performance.now();
       processFrame();
-      scheduleFrame();
     }, delay);
-  }, [isRunning, getFrameIntervalMs]);
+  }, []);
 
   // Process one frame
   const processFrame = useCallback(() => {
-    if (!isRunning || !videoRef.current || !trackerRef.current) {
-      scheduleFrame();
+    if (!runningRef.current || !videoRef.current || !trackerRef.current) {
       return;
     }
 
@@ -234,6 +322,10 @@ export function CameraTracker({
 
     const hands: TrackedHand[] = result.landmarks.map((landmarks, i) => {
       const handednessCategory = result.handedness?.[i]?.[0];
+      // MediaPipe labels hands in image space. Because the preview video is
+      // shown unmirrored (no CSS flip), that label already matches the
+      // user's actual hand — e.g. 'Right' for their right hand — so it is
+      // passed through unchanged.
       const handedness: Handedness =
         handednessCategory?.categoryName === 'Left' ? 'Left' : 'Right';
       const confidence = handednessCategory?.score ?? 1;
@@ -270,19 +362,16 @@ export function CameraTracker({
     lastProcessTimeRef.current = now;
 
     const resultPayload: TrackerResult = { hands, timestamp };
-    if (onResult) {
-      onResult(resultPayload);
-    }
-    if (window.electronAPI) {
-      window.electronAPI.send('hand-landmarks', resultPayload);
-    }
+    onResultRef.current?.(resultPayload);
 
     scheduleFrame();
-  }, [isRunning, onResult, normalizeLandmarks, getFrameIntervalMs]);
+  }, [scheduleFrame]);
 
   // Cleanup on unmount
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopTracking();
       if (trackerRef.current) {
         trackerRef.current.close();
@@ -291,12 +380,28 @@ export function CameraTracker({
     };
   }, [stopTracking]);
 
-  // Start camera when running and tracker ready
+  // Start automatically once the tracker is ready (record/accuracy views), and
+  // restart when control is enabled so a manually stopped camera comes back.
   useEffect(() => {
-    if (isRunning && trackerRef.current && !streamRef.current) {
-      startTracking();
+    if (
+      (autoStart || controlActive) &&
+      cameraStatus === 'active' &&
+      !runningRef.current
+    ) {
+      void startTracking();
     }
-  }, [isRunning, trackerRef.current, startTracking]);
+  }, [autoStart, controlActive, cameraStatus, startTracking]);
+
+  // Enabling control after a failure retries setup once (rising edge only, so
+  // a persistent error does not loop).
+  const previousControlActiveRef = useRef(controlActive);
+  useEffect(() => {
+    const wasActive = previousControlActiveRef.current;
+    previousControlActiveRef.current = controlActive;
+    if (controlActive && !wasActive && cameraStatus === 'error') {
+      retryCamera();
+    }
+  }, [controlActive, cameraStatus, retryCamera]);
 
   // Toggle button
   const toggleControl = useCallback(() => {
@@ -394,10 +499,7 @@ export function CameraTracker({
         </button>
         {cameraStatus === 'error' && (
           <button
-            onClick={() => {
-              setCameraError(undefined);
-              setCameraStatus('idle');
-            }}
+            onClick={retryCamera}
             style={{
               padding: '8px 14px',
               borderRadius: 6,
@@ -408,7 +510,7 @@ export function CameraTracker({
               cursor: 'pointer',
             }}
           >
-            Clear error
+            Retry camera
           </button>
         )}
       </div>
